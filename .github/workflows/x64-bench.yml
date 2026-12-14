@@ -1,0 +1,57 @@
+name: x64-bench
+on:
+  push:
+    branches: [x86-64-jit-bench]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build branch and main
+        run: |
+          cargo build --release -p esp32sim --bins
+          git fetch -q https://github.com/mikroverk/esp32sim 09d6678441d15be65fe33c1a1f292c8996dc0d6a
+          git worktree add -q ../main 09d6678441d15be65fe33c1a1f292c8996dc0d6a
+          (cd ../main && cargo build --release -p esp32sim --bins)
+          mkdir bins && cp target/release/esp32sim bins/branch && cp ../main/target/release/esp32sim bins/main
+      - uses: actions/upload-artifact@v4
+        with: { name: bins, path: bins }
+  bench:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: bins, path: bins }
+      - name: Bench
+        run: |
+          chmod +x bins/*
+          cpu=$(lscpu | sed -n 's/^Model name: *//p' | tr ' ' '_')
+          tools/fetch-demo-assets.sh --no-linux >/dev/null
+          FW=$PWD/web/wasm/fw
+          python3 -c "
+          img=bytearray(b'\xff'*(4<<20))
+          a=open('$FW/ESP32_GENERIC-20260824-v1.29.0.bin','rb').read(); img[0x1000:0x1000+len(a)]=a
+          b=open('$FW/public/tdisplay-vfs.bin','rb').read(); img[0x200000:0x200000+len(b)]=b
+          open('/tmp/tdisplay.bin','wb').write(img)"
+          hello30="--chip esp32 --rom $FW/esp32_rev300_rom.elf --board esp32dev --boot rom --no-dump --console uart0 --bootloader $FW/public/classic-hello-bootloader.bin --ptable $FW/public/classic-hello-ptable.bin --app $FW/public/classic-hello_world.bin --max-seconds 30"
+          tdisp="--chip esp32 --rom $FW/esp32_rev300_rom.elf --board ttgo-tdisplay --boot rom --flash-image /tmp/tdisplay.bin --max-seconds 8 --no-dump"
+          softap="--chip esp32 --rom $FW/esp32_rev300_rom.elf --board esp32dev --boot rom --no-dump --console uart0 --bootloader $FW/public/classic-softap-bootloader.bin --ptable $FW/public/classic-softap-ptable.bin --app $FW/public/classic-wifi_softap.bin --wifi-sta ssid=esp32sim-ap,psk=esp32sim-pass --max-seconds 6"
+          s3hello="--rom $FW/esp32s3_rev0_rom.elf --board none --boot rom --no-dump --console uart0 --bootloader $FW/public/hello-bootloader.bin --ptable $FW/public/hello-ptable.bin --app $FW/public/hello_world.bin --max-seconds 30"
+          for w in hello30 tdisp softap s3hello; do
+            eval "args=\$$w"
+            for round in 1 2 3 4 5; do
+              for arm in main nojit h0 h32; do
+                bin=bins/branch; extra=""; hot=0
+                case $arm in main) bin=bins/main;; nojit) extra="--no-jit";; h*) hot=${arm#h};; esac
+                rc=0; XTENSA_JIT_HOT=$hot /usr/bin/time -f "%U %S" -o /tmp/t $bin $args $extra > /tmp/out 2> /tmp/err || rc=$?
+                echo "$cpu $w $round $arm user=$(tail -1 /tmp/t | cut -d' ' -f1) rc=$rc $(grep -o 'core0 [0-9]* + core1 [0-9]*' /tmp/err) out=$(sha256sum /tmp/out | cut -c1-12) $(grep -o 'jit: [0-9]* compiled' /tmp/err)"
+              done
+            done
+          done
